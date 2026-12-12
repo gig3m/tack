@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type Activity, type Board, type CardDetail, type Checklist } from './api.ts';
+import { api, type FileLimits, type Activity, type Board, type CardDetail, type Checklist } from './api.ts';
 import { Avatar, Markdown, BotIcon, dueState, formatBytes, formatDue, navigate, timeAgo, toLocalInput, useClickOutside } from './lib.tsx';
 import { useSession } from './App.tsx';
 import { describeActivity } from './activity.ts';
@@ -197,8 +197,13 @@ function Attachments({ card, canEdit, act, onUploaded, onError }: { card: CardDe
   const [busy, setBusy] = useState(false);
   const [over, setOver] = useState(false);
   const { me } = useSession();
+  const [limits, setLimits] = useState<FileLimits>();
+  useEffect(() => { api.get<FileLimits>('/file-settings').then(setLimits).catch(() => {}); }, []);
   const upload = async (files: FileList | null) => {
-    if (!files?.length) return;
+    if (!files?.length || busy) return;
+    if (files.length > 10) return onError('Choose up to 10 files at a time.');
+    if (limits && Array.from(files).some(f => f.size > limits.upload_mb * 1048576))
+      return onError('Maximum file size is ' + limits.upload_mb + ' MB.');
     const form = new FormData();
     for (const f of files) form.append('files', f);
     setBusy(true);
@@ -215,6 +220,7 @@ function Attachments({ card, canEdit, act, onUploaded, onError }: { card: CardDe
         {canEdit && <button onClick={() => input.current?.click()} disabled={busy}>{busy ? 'Uploading…' : 'Add'}</button>}
         <input ref={input} type="file" multiple hidden onChange={(e) => { upload(e.target.files); e.target.value = ''; }} />
       </div>
+      {canEdit && limits && <p className="small muted">Up to 10 files · {limits.upload_mb} MB each</p>}
       {card.attachments.length === 0 ? <p className="muted small">{canEdit ? 'Drop files here.' : 'None.'}</p> : (
         <ul className="files">
           {card.attachments.map((a) => (

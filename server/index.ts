@@ -1,3 +1,5 @@
+import { MB, limits, setLimits, tooLarge } from './limits.ts';
+import { canonical, installFileRoutes } from './file-links.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import crypto from 'node:crypto';
@@ -18,11 +20,18 @@ const TRUST_PROXY = process.env.TACK_TRUST_PROXY ?? 'loopback, linklocal, unique
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', TRUST_PROXY);
-app.all('/mcp', express.json({ limit: '10mb' }), mcpHandler);
+installFileRoutes(app);
+app.all('/mcp', (req, res, next) => {
+  // Refuse anonymous requests before buffering a potentially large JSON body.
+  // The handler authenticates again after parsing in case access changed.
+  if (req.method !== 'POST' || auth.authenticate(req)?.via !== 'token') return mcpHandler(req, res);
+  const limit = 4 * Math.ceil(limits().inline_mb * MB / 3) + MB;
+  express.json({ limit })(req, res, next);
+}, mcpHandler);
 app.use(express.json({ limit: '2mb' }));
 
-const baseUrl = (req: Request) => process.env.TACK_PUBLIC_URL?.replace(/\/$/, '') ?? `${req.protocol}://${req.get('host')}`;
-const secure = (req: Request) => req.secure || (process.env.TACK_PUBLIC_URL ?? '').startsWith('https://');
+const baseUrl = (req: Request) => canonical ?? `${req.protocol}://${req.get('host')}`;
+const secure = (req: Request) => req.secure || (canonical ?? '').startsWith('https://');
 
 /** Cookie-authenticated writes must come from our own origin (CSRF guard). Token auth is exempt. */
 function sameOrigin(req: Request) {
@@ -31,7 +40,7 @@ function sameOrigin(req: Request) {
   const origin = req.headers.origin;
   if (!origin) return req.headers['sec-fetch-site'] === 'same-origin' || req.headers['sec-fetch-site'] === undefined;
   try {
-    return new URL(origin).host === req.get('host') || origin === process.env.TACK_PUBLIC_URL?.replace(/\/$/, '');
+    return new URL(origin).host === req.get('host') || origin === canonical;
   } catch {
     return false;
   }
@@ -96,6 +105,12 @@ r.post('/auth/signup', open(async (req, res) => {
   const token = await auth.signup(req.body);
   res.setHeader('Set-Cookie', auth.sessionCookie(token, secure(req)));
   return { ok: true };
+}));
+
+r.get('/file-settings', authed(() => limits()));
+r.patch('/admin/file-settings', authed((actor, req) => {
+  auth.requireInstanceAdmin(actor);
+  return setLimits(req.body);
 }));
 
 // ---------- me ----------
@@ -172,22 +187,27 @@ r.patch('/checklist-items/:id', authed((a, req) => svc.updateChecklistItem(a, n(
 r.delete('/checklist-items/:id', authed((a, req) => svc.deleteChecklistItem(a, n(req.params.id))));
 
 // ---------- attachments ----------
-const upload = multer({
+const upload = () => multer({
   storage: multer.diskStorage({
     destination: UPLOAD_DIR,
     filename: (_req, _file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`),
   }),
-  limits: { fileSize: svc.MAX_UPLOAD_BYTES, files: 10 },
+  limits: { fileSize: limits().upload_mb * MB + 1, files: 10 },
 });
 r.post('/cards/:id/attachments', authed(async (a, req, res) => {
   // Check access before accepting bytes.
   svc.assertCardRole(a, n(req.params.id), 'member');
-  await new Promise<void>((resolve, reject) => upload.array('files', 10)(req, res, (err) => (err ? reject(err) : resolve())));
+  await new Promise<void>((resolve, reject) => upload().array('files', 10)(req, res, (err) => (err ? reject(err) : resolve())));
   const files = (req.files as Express.Multer.File[] | undefined) ?? [];
   if (!files.length) throw bad('No files uploaded (field name "files")');
   const saved = [];
   try {
-    for (const f of files) saved.push(svc.addAttachment(a, n(req.params.id), f));
+    const current = auth.authenticate(req);
+    if (!current || current.id !== a.id) {
+      for (const f of files) fs.rm(f.path, { force: true }, () => {});
+      throw new HttpError(401, 'Sign in again');
+    }
+    for (const f of files) saved.push(svc.addAttachment(current, n(req.params.id), f));
   } catch (e) {
     // Files not yet recorded would otherwise be orphaned on disk.
     for (const f of files.slice(saved.length + 1)) fs.rm(f.path, { force: true }, () => {});
@@ -226,14 +246,18 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
   const e = err as { type?: string; code?: string; message?: string; status?: number };
   if (e.type === 'entity.parse.failed') { res.status(400).json({ error: 'Invalid JSON body' }); return; }
-  if (e.type === 'entity.too.large') { res.status(413).json({ error: 'Request body too large' }); return; }
-  if (e.code === 'LIMIT_FILE_SIZE') { res.status(413).json({ error: `File too large (max ${svc.MAX_UPLOAD_BYTES / 1048576} MB)` }); return; }
+  if (e.type === 'entity.too.large') { res.status(413).json({ error: _req.path === '/mcp' ? tooLarge().message + '. Encoded request too large. Use attach_file or create_upload_link.' : 'Request body too large' }); return; }
+  if (e.code === 'LIMIT_FILE_SIZE') { res.status(413).json({ error: tooLarge().message }); return; }
   if (e.code?.startsWith('LIMIT_')) { res.status(400).json({ error: e.message }); return; }
   console.error(err);
   res.status(500).json({ error: 'Internal server error' });
 });
 
 const server = app.listen(PORT, () => console.log(`tack listening on :${PORT}`));
+// Allow sustained uploads over slower connections. Keep the header deadline
+// and bound idle request bodies independently of the total transfer time.
+server.requestTimeout = 60 * 60 * 1000;
+server.setTimeout(90000);
 const shutdown = () => { server.close(() => process.exit(0)); server.closeAllConnections(); };
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

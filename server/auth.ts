@@ -14,6 +14,7 @@ export interface Actor {
   name: string;
   is_admin: boolean;
   via: 'session' | 'token';
+  tokenId?: number;
 }
 
 interface UserRow {
@@ -60,6 +61,15 @@ export function publicUser(u: Pick<UserRow, 'id' | 'kind' | 'username' | 'name' 
   return { id: u.id, kind: u.kind, username: u.username, name: u.name, color: u.color };
 }
 
+/** Link use needs a still-valid issuing token, user and owner. */
+export function linkedActor(tokenId: number): Actor {
+  const row = get<UserRow>(`SELECT u.* FROM api_tokens t JOIN users u ON u.id=t.user_id
+    WHERE t.id=? AND u.disabled=0
+    AND NOT EXISTS (SELECT 1 FROM users o WHERE o.id=u.owner_id AND o.disabled=1)`, tokenId);
+  if (!row) throw notFound();
+  return { ...toActor(row, 'token'), tokenId };
+}
+
 /** Resolve the caller from a Bearer token or session cookie. */
 export function authenticate(req: Request): Actor | null {
   const header = req.headers.authorization;
@@ -73,7 +83,7 @@ export function authenticate(req: Request): Actor | null {
     );
     if (!row) return null;
     run('UPDATE api_tokens SET last_used_at = ? WHERE id = ?', now(), row.token_id);
-    return toActor(row, 'token');
+    return { ...toActor(row, 'token'), tokenId: row.token_id };
   }
   const cookie = parseCookies(req.headers.cookie)[SESSION_COOKIE];
   if (!cookie) return null;

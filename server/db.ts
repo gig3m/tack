@@ -160,6 +160,20 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX notifications_user ON notifications(user_id, read, id);
   `,
+  `
+  CREATE TABLE file_settings (
+    id INTEGER PRIMARY KEY CHECK(id=1), upload_mb INTEGER NOT NULL,
+    inline_mb INTEGER NOT NULL, link_minutes INTEGER NOT NULL
+  );
+  INSERT INTO file_settings VALUES (1,2000,10,15);
+  CREATE TABLE file_links (
+    hash TEXT PRIMARY KEY, token_id INTEGER NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+    card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    attachment_id INTEGER REFERENCES attachments(id) ON DELETE CASCADE,
+    filename TEXT, mime TEXT, expires INTEGER NOT NULL, claimed INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX file_link_expiry ON file_links(expires);
+  `,
 ];
 
 function migrate() {

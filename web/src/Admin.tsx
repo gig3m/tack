@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api } from './api.ts';
+import { api, type FileLimits } from './api.ts';
 import { Avatar } from './lib.tsx';
 import { useSession } from './App.tsx';
 
@@ -23,6 +23,7 @@ export function Admin() {
   return (
     <div className="page narrow">
       <h1>Admin</h1>
+      <FileSettings />
       {error && <p className="error">{error}</p>}
       <section className="panel">
         <h2>Invite someone</h2>
@@ -69,5 +70,39 @@ export function Admin() {
         </table>
       </section>
     </div>
+  );
+}
+
+function FileSettings() {
+  const [limits, setLimits] = useState<FileLimits>();
+  const [status, setStatus] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { api.get<FileLimits>('/file-settings').then(setLimits).catch(e => setStatus(e.message)); }, []);
+  return (
+    <section className="panel">
+      <h2>Attachment limits</h2>
+      <p className="muted small">Applies to everyone. Agents can transfer larger files with temporary links.</p>
+      {limits && <form onSubmit={async e => {
+        e.preventDefault();
+        setBusy(true);
+        const fields = new FormData(e.currentTarget);
+        try {
+          setLimits(await api.patch<FileLimits>('/admin/file-settings', {
+            upload_mb: Number(fields.get('upload_mb')), inline_mb: Number(fields.get('inline_mb')),
+            link_minutes: Number(fields.get('link_minutes')),
+          }));
+          setStatus('Limits saved.');
+        } catch (err) { setStatus((err as Error).message); }
+        finally { setBusy(false); }
+      }} onChange={() => setStatus('')}>
+        <div className="file-settings">
+          <label>Upload per file (MB)<input required type="number" name="upload_mb" min={1} max={102400} defaultValue={limits.upload_mb} /></label>
+          <label>Inline MCP file (MB)<input required type="number" name="inline_mb" min={1} max={100} defaultValue={limits.inline_mb} /></label>
+          <label>Link lifetime (minutes)<input required type="number" name="link_minutes" min={1} max={1440} defaultValue={limits.link_minutes} /></label>
+        </div>
+        <button type="submit" className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save limits'}</button>
+      </form>}
+      {status && <p role="status">{status}</p>}
+    </section>
   );
 }

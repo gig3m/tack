@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import { checkSize } from './limits.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { all, get, run, tx, UPLOAD_DIR } from './db.ts';
@@ -754,30 +756,36 @@ export function deleteChecklistItem(actor: Actor, itemId: number) {
 
 // ---------- attachments ----------
 
-export const MAX_UPLOAD_BYTES = Number(process.env.TACK_MAX_UPLOAD_MB ?? 25) * 1024 * 1024;
-
 export function addAttachment(actor: Actor, cardId: number, file: { originalname: string; mimetype: string; size: number; filename: string }) {
-  let c: CardRow;
   try {
-    c = cardRow(actor, cardId, 'member');
+    checkSize(file.size);
+    return tx(() => {
+      const c = cardRow(actor, cardId, 'member');
+      const name = file.originalname.replace(/[\r\n"\\/]/g, '_').slice(0, 255) || 'file';
+      const { id } = run('INSERT INTO attachments (card_id, user_id, filename, mime, size, stored_name) VALUES (?, ?, ?, ?, ?, ?)',
+        cardId, actor.id, name, file.mimetype || 'application/octet-stream', file.size, file.filename);
+      log(actor, c.board_id, cardId, 'attachment.added', { attachment_id: id, filename: name });
+      return { id, filename: name, mime: file.mimetype, size: file.size, url: `/api/attachments/${id}` };
+    });
   } catch (e) {
     fs.rm(path.join(UPLOAD_DIR, file.filename), { force: true }, () => {});
     throw e;
   }
-  const name = file.originalname.replace(/[\r\n"\\/]/g, '_').slice(0, 255) || 'file';
-  const { id } = run('INSERT INTO attachments (card_id, user_id, filename, mime, size, stored_name) VALUES (?, ?, ?, ?, ?, ?)',
-    cardId, actor.id, name, file.mimetype || 'application/octet-stream', file.size, file.filename);
-  log(actor, c.board_id, cardId, 'attachment.added', { attachment_id: id, filename: name });
-  return { id, filename: name, mime: file.mimetype, size: file.size, url: `/api/attachments/${id}` };
 }
 
-/** Text attachment from content (used by agents over MCP). */
-export function addTextAttachment(actor: Actor, cardId: number, filename: string, content: string, mime = 'text/plain') {
+/** Inline uploads share all board, activity and size checks with browser uploads. */
+export function addInline(actor: Actor, cardId: number, filename: string, content: Buffer, mime: string) {
   cardRow(actor, cardId, 'member');
-  if (Buffer.byteLength(content) > MAX_UPLOAD_BYTES) throw bad('Attachment is too large');
-  const stored = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  fs.writeFileSync(path.join(UPLOAD_DIR, stored), content);
-  return addAttachment(actor, cardId, { originalname: filename, mimetype: mime, size: Buffer.byteLength(content), filename: stored });
+  checkSize(content.length, true);
+  const stored = crypto.randomUUID();
+  const target = path.join(UPLOAD_DIR, stored);
+  try {
+    fs.writeFileSync(target, content, { flag: 'wx' });
+    return addAttachment(actor, cardId, { originalname: filename, mimetype: mime, size: content.length, filename: stored });
+  } catch (e) {
+    fs.rmSync(target, { force: true });
+    throw e;
+  }
 }
 
 export function attachmentFile(actor: Actor, attachmentId: number) {

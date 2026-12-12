@@ -1,3 +1,5 @@
+import { request } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -11,7 +13,7 @@ let server: ChildProcess;
 
 before(async () => {
   fs.rmSync(DATA, { recursive: true, force: true });
-  server = spawn(process.execPath, ['server/index.ts'], { env: { ...process.env, PORT: String(PORT), TACK_DATA_DIR: DATA, TACK_STATIC_DIR: '/nonexistent' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  server = spawn(process.execPath, ['server/index.ts'], { env: { ...process.env, PORT: String(PORT), TACK_PUBLIC_URLS: BASE + ',https://second.example', TACK_DATA_DIR: DATA, TACK_STATIC_DIR: '/nonexistent' }, stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise<void>((resolve) => server.stdout!.on('data', (d) => String(d).includes('listening') && resolve()));
 });
 
@@ -396,4 +398,140 @@ test('round 4 regressions: concurrent bad logins all count toward the limit', as
   const statuses = await Promise.all(tries);
   assert.equal(statuses.filter((s) => s === 401).length, 10, statuses.join(','));
   assert.equal(statuses.filter((s) => s === 429).length, 2, statuses.join(','));
+});
+
+test('attachment settings, delivery methods and scoped links', async () => {
+  const settings = '/api/admin/file-settings';
+  const defaults = { upload_mb: 2000, inline_mb: 10, link_minutes: 15 };
+  const board = await alice.post('/api/boards', { name: 'Files' });
+  const card = await alice.post('/api/cards', { list_id: board.lists[0].id, title: 'Files' });
+  const agent = await alice.post('/api/agents', { username: 'file-bot', name: 'File Bot' });
+  const credential = await alice.post('/api/me/tokens', { name: 'files', agent_id: agent.id });
+  const token = credential.token;
+  const member = '/api/boards/' + board.id + '/members';
+  const args = { card_id: card.id, filename: 'data.bin' };
+  const issue = () => tool(token, 'create_upload_link', args);
+  const put = (url: string, body: BodyInit) => fetch(url, { method: 'PUT', body });
+  const read = (attachment_id: number, mode = 'auto', extra = {}) =>
+    tool(token, 'read_attachment', { attachment_id, mode, ...extra });
+  assert.equal((await issue()).isError, true);
+  await alice.post(member, { user_id: agent.id, role: 'member' });
+  const user = new Client();
+  user.token = token;
+  assert.deepEqual(await user.get('/api/file-settings'), defaults);
+  await user.patch(settings, defaults, 403);
+  await alice.patch(settings, { ...defaults, inline_mb: 101 }, 400);
+  await alice.patch(settings, { ...defaults, upload_mb: 1 }, 400);
+  await alice.patch(settings, { ...defaults, link_minutes: 0 }, 400);
+  const limits = { upload_mb: 2, inline_mb: 1, link_minutes: 1 };
+  await alice.patch(settings, limits);
+  assert.deepEqual((await tool(token, 'whoami')).data.file_limits, limits);
+
+  for (const ext of ['txt', 'csv', 'pdf', 'docx', 'xlsx', 'pptx', 'png', 'bin']) {
+    const data = ['pdf','docx','xlsx','pptx'].includes(ext) ? fs.readFileSync('test/fixtures/sample.' + ext) : Buffer.from('Tack sample');
+    const base64 = data.toString('base64');
+    const uploaded = await tool(token, 'attach_file', { ...args, filename: 'sample.' + ext, base64,
+      mime: ext === 'png' ? 'image/png' : 'application/octet-stream' });
+    assert.equal(uploaded.isError, false, uploaded.text);
+    const attachment_id = uploaded.data.id;
+    const inline = await mcp(token, 'tools/call', { name: 'read_attachment', arguments: { attachment_id, mode: 'file' } });
+    assert.equal(inline.result.content[1].resource.blob, base64);
+    const link = (await read(attachment_id, 'link')).data;
+    assert.equal(new URL(link.url).origin, BASE);
+    assert.deepEqual(Buffer.from(await (await fetch(link.url)).arrayBuffer()), data);
+    assert.equal((await fetch(link.url + '/other')).status, 404);
+    assert.equal((await put(link.url.replace('/d/', '/u/'), 'x')).status, 404);
+    const auto = await read(attachment_id);
+    const page = (await read(attachment_id, 'text')).data;
+    if (ext === 'png' || ext === 'bin') {
+      assert.ok(page.methods.includes('link'));
+      if (ext === 'png') {
+        const r = await mcp(token, 'tools/call', { name: 'read_attachment', arguments: { attachment_id } });
+        assert.equal(r.result.content[1].type, 'image');
+      }
+    } else {
+      assert.match(auto.text, /Tack sample/, ext + ': ' + auto.text);
+      assert.match(page.text, /Tack sample/);
+      if (ext === 'xlsx') assert.match(page.text, /Tack sample\t\t42/);
+    }
+  }
+  const chinese = await tool(token, 'attach_file', { ...args, filename: 'cjk.pdf',
+    base64: fs.readFileSync('test/fixtures/cjk.pdf').toString('base64') });
+  assert.equal((await read(chinese.data.id, 'text')).data.text, '中文');
+  const office = await tool(token, 'attach_file', { ...args, filename: 'report',
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    base64: fs.readFileSync('test/fixtures/sample.docx').toString('base64') });
+  assert.match((await read(office.data.id, 'text')).data.text, /Tack sample/);
+  const probe = new DatabaseSync(path.join(DATA, 'tack.db'));
+  probe.exec("CREATE TRIGGER fail_activity BEFORE INSERT ON activity BEGIN SELECT RAISE(ABORT,'test activity failure'); END");
+  const failed = await tool(token, 'attach_text', { ...args, filename: 'rollback.txt', content: 'probe' });
+  probe.exec('DROP TRIGGER fail_activity');
+  assert.equal(failed.isError, true);
+  assert.equal(probe.prepare("SELECT id FROM attachments WHERE filename='rollback.txt'").get(), undefined);
+  probe.close();
+  const text = (await tool(token, 'attach_text', { ...args, content: '🧭é旅!' })).data;
+  const page = (await read(text.id, 'text', { max_chars: 2 })).data;
+  assert.equal(page.text, '🧭é');
+  assert.equal((await read(text.id, 'text', { offset: page.next_offset })).data.text, '旅!');
+  assert.equal((await tool(token, 'attach_file', { ...args, base64: '!!!' })).isError, true);
+  const mb = 1048576;
+  const inline = (n: number) => tool(token, 'attach_file', { ...args, base64: Buffer.alloc(n).toString('base64') });
+  assert.equal((await inline(mb)).isError, false);
+  assert.equal((await inline(mb+1)).isError, true);
+  assert.equal((await tool(token, 'attach_text', { ...args, content: 'x'.repeat(mb+1) })).isError, true);
+  const big = await fetch(BASE + '/mcp', { method:'POST', headers:{'content-type':'application/json', authorization:'Bearer '+token}, body:JSON.stringify({ x:'x'.repeat(3*mb) }) });
+  assert.equal(big.status,413);
+  const browser = async (size: number) => {
+    const form = new FormData();
+    form.append('files', new Blob([new Uint8Array(size)]), 'test.bin');
+    return fetch(BASE + '/api/cards/' + card.id + '/attachments', {method:'POST',body:form,headers:{cookie:alice.cookie,origin:BASE}});
+  };
+  assert.equal((await browser(2*mb)).status,200);
+  assert.equal((await browser(2*mb+1)).status,413);
+  for (const [host, expected] of [['second.example', 'https://second.example'], ['unknown.example', BASE]]) {
+    const response = await new Promise<string>((resolve, reject) => {
+      const req = request(BASE + '/mcp', { method: 'POST', headers: {
+        host, 'x-forwarded-proto': 'https', 'content-type': 'application/json',
+        accept: 'application/json, text/event-stream', authorization: 'Bearer ' + token,
+      } }, res => {
+        let body = '';
+        res.on('data', chunk => { body += chunk; });
+        res.on('end', () => resolve(body));
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'create_upload_link', arguments: args } }));
+    });
+    const link = JSON.parse(JSON.parse(response).result.content[0].text);
+    assert.equal(new URL(link.url).origin, expected);
+  }
+  const stream = new Blob([new Uint8Array(2 * mb + 1)]).stream();
+  const oversized = await fetch((await issue()).data.url, { method: 'PUT', body: stream, duplex: 'half' } as RequestInit);
+  assert.equal(oversized.status, 413);
+  const once = (await issue()).data.url;
+  const results = await Promise.all([put(once,Buffer.alloc(2*mb)), put(once,Buffer.alloc(2*mb))]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[201,404]);
+  const saved = await results.find(r=>r.status===201)!.json();
+  assert.equal(saved.size,2*mb);
+  assert.equal((await read(saved.id,'file')).isError,true);
+  assert.equal((await put((await issue()).data.url,Buffer.alloc(2*mb+1))).status,413);
+  const expired = (await issue()).data.url;
+  const download = (await read(saved.id,'link')).data.url;
+  const db = new DatabaseSync(path.join(DATA,'tack.db'));
+  db.exec('UPDATE file_links SET expires=0');
+  db.close();
+  assert.equal((await put(expired,'x')).status,404);
+  assert.equal((await fetch(download)).status,404);
+  const denied = (await issue()).data.url;
+  await alice.patch(member+'/'+agent.id,{role:'observer'});
+  assert.equal((await put(denied,'x')).status,403);
+  assert.equal((await issue()).isError,true);
+  const old = (await read(saved.id,'link')).data.url;
+  await alice.del(member+'/'+agent.id);
+  assert.equal((await fetch(old)).status,404);
+  await alice.post(member,{user_id:agent.id,role:'member'});
+  const revoked = (await issue()).data.url;
+  await alice.del('/api/tokens/'+credential.id);
+  assert.equal((await put(revoked,'x')).status,404);
+  await alice.patch(settings,defaults);
 });

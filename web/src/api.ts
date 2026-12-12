@@ -138,3 +138,9 @@ export interface Notification {
 }
 export interface Token { id: number; name: string; prefix: string; created_at: string; last_used_at: string | null }
 export interface Agent extends User { owner_id: number | null; owner_name: string | null; disabled: boolean; tokens: Token[] }
+
+export interface FileLimits {
+  upload_mb: number;
+  inline_mb: number;
+  link_minutes: number;
+}

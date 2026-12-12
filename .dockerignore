@@ -5,3 +5,7 @@ test
 .git
 *.log
 TASKS.md
+db-snapshot
+docker-compose.override.yml
+CLAUDE.md
+docs

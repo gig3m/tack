@@ -3,20 +3,22 @@
  * Each request authenticates with `Authorization: Bearer <token>`; the token's user (human or agent)
  * is the actor, so agents are bound by the same board roles as people.
  */
-import fs from 'node:fs';
+import * as files from './files.ts';
+import { fileOrigin } from './file-links.ts';
+import { limits } from './limits.ts';
 import type { Request, Response } from 'express';
 import { authenticate, me, listUsers, type Actor } from './auth.ts';
 import * as svc from './services.ts';
 import { HttpError } from './util.ts';
 
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-const SERVER_INFO = { name: 'tack', title: 'Tack kanban', version: '0.1.0' };
+const SERVER_INFO = { name: 'tack', title: 'Tack kanban', version: '0.2.0' };
 
 const INSTRUCTIONS = `Tack is a kanban board. Boards contain ordered lists; lists contain ordered cards.
 Cards have markdown descriptions, labels, assignees, due dates, checklists, comments and attachments.
 You act as your own account; your board role decides what you may do (observer: read; member: edit; admin: manage board & members).
 Typical loop: whoami → list_notifications / search_cards {assignee:"me"} → get_card → work → add_comment / update_card / move_card.
-Positions are 0-based indexes within the destination list. Dates are ISO 8601. Mention people in comments with @username.`;
+Use whoami for file limits. Read next_offset pages with mode text. File links are temporary secrets. PUT raw bytes once without authorization headers.\nPositions are 0-based indexes within the destination list. Dates are ISO 8601. Mention people in comments with @username.`;
 
 type Json = Record<string, unknown>;
 interface Tool {
@@ -24,7 +26,7 @@ interface Tool {
   description: string;
   inputSchema: Json;
   annotations?: Json;
-  run: (actor: Actor, a: Json) => unknown;
+  run: (actor: Actor, a: Json, origin: string | undefined) => unknown;
 }
 
 const id = (description: string) => ({ type: 'integer', description });
@@ -57,7 +59,7 @@ function readableBoard(actor: Actor, boardId: number) {
 const TOOLS: Tool[] = [
   {
     name: 'whoami', description: 'Your account (id, username, kind) and unread notification count.', inputSchema: schema({}), annotations: RO,
-    run: (actor) => ({ ...me(actor), unread_notifications: svc.listNotifications(actor, { unread_only: true, limit: 1 }).unread }),
+    run: (actor) => ({ ...me(actor), file_limits: limits(), unread_notifications: svc.listNotifications(actor, { unread_only: true, limit: 1 }).unread }),
   },
   {
     name: 'list_boards', description: 'Boards you can see, with your role on each.', annotations: RO,
@@ -187,21 +189,23 @@ const TOOLS: Tool[] = [
   {
     name: 'attach_text', description: 'Attach a text file (notes, logs, a patch, markdown report) to a card.',
     inputSchema: schema({ card_id: id('Card id'), filename: s('File name, e.g. report.md'), content: s('File contents'), mime: s('MIME type (default text/plain)') }, ['card_id', 'filename', 'content']),
-    run: (actor, a) => svc.addTextAttachment(actor, Number(a.card_id), String(a.filename), String(a.content), typeof a.mime === 'string' ? a.mime : 'text/plain'),
+    run: (actor, a) => files.attach(actor, a, false),
   },
   {
-    name: 'read_attachment', description: 'Read an attachment: text files return their contents, images return the image, other files return metadata.', annotations: RO,
-    inputSchema: schema({ attachment_id: id('Attachment id') }, ['attachment_id']),
-    run: (actor, a) => {
-      const f = svc.attachmentFile(actor, Number(a.attachment_id));
-      const meta = { id: f.id, filename: f.filename, mime: f.mime, size: f.size };
-      const texty = /^text\/|json|xml|yaml|csv|javascript|markdown|x-sh|x-diff|x-patch/.test(f.mime) || /\.(md|txt|log|csv|json|ya?ml|diff|patch|[jt]sx?|py|rs|go|sh)$/i.test(f.filename);
-      if (texty && f.size <= 512 * 1024) return { content: [{ type: 'text', text: fs.readFileSync(f.path, 'utf8') }] };
-      if (f.mime.startsWith('image/') && f.size <= 5 * 1024 * 1024) {
-        return { content: [{ type: 'text', text: JSON.stringify(meta) }, { type: 'image', data: fs.readFileSync(f.path).toString('base64'), mimeType: f.mime }] };
-      }
-      return { ...meta, note: 'Binary or too large to inline.' };
-    },
+    name: 'attach_file', description: 'Attach inline standard base64. For larger files use create_upload_link.',
+    inputSchema: schema({ card_id: id('Card id'), filename: s('Filename'), mime: s('Content type'), base64: s('Padded base64') }, ['card_id','filename','base64']),
+    run: (actor, a) => files.attach(actor, a, true),
+  },
+  {
+    name: 'create_upload_link', description: 'One-time URL. Finish the raw file PUT before expiry, without credentials. Treat this URL as secret.',
+    inputSchema: schema({ card_id: id('Card id'), filename: s('Filename'), mime: s('Content type') }, ['card_id','filename']),
+    run: files.uploadLink,
+  },
+  {
+    name: 'read_attachment', description: 'Auto returns small text/images or metadata and a text page. For more use text with next_offset. File returns an inline resource. Link returns a temporary secret download URL.',
+    inputSchema: schema({ attachment_id: id('Attachment id'), mode: { type: 'string', enum: ['auto','text','file','link'] },
+      offset: id('UTF-8 byte offset returned as next_offset'), max_chars: id('Characters per page (1–50000, default 20000)') }, ['attachment_id']),
+    run: files.read,
   },
   {
     name: 'get_activity', description: 'Recent activity on a board or card, newest first.', annotations: RO,
@@ -224,11 +228,11 @@ const byName = new Map(TOOLS.map((t) => [t.name, t]));
 
 interface RpcMessage { jsonrpc?: string; id?: string | number | null; method?: string; params?: Json }
 
-function callTool(actor: Actor, params: Json) {
+async function callTool(actor: Actor, params: Json, origin: string | undefined) {
   const tool = byName.get(String(params.name));
   if (!tool) return { content: [{ type: 'text', text: `Unknown tool: ${String(params.name)}` }], isError: true };
   try {
-    const out = tool.run(actor, (params.arguments as Json) ?? {});
+    const out = await tool.run(actor, (params.arguments as Json) ?? {}, origin);
     if (out && typeof out === 'object' && 'content' in out && Array.isArray((out as Json).content)) return out;
     return { content: [{ type: 'text', text: JSON.stringify(out ?? { ok: true }) }] };
   } catch (e) {
@@ -238,7 +242,7 @@ function callTool(actor: Actor, params: Json) {
   }
 }
 
-function handle(actor: Actor, m: RpcMessage): Json | null {
+async function handle(actor: Actor, m: RpcMessage, origin: string | undefined): Promise<Json | null> {
   const reply = (result: unknown) => ({ jsonrpc: '2.0', id: m.id ?? null, result });
   const error = (code: number, message: string) => ({ jsonrpc: '2.0', id: m.id ?? null, error: { code, message } });
   if (m.jsonrpc !== '2.0' || typeof m.method !== 'string') return error(-32600, 'Invalid request');
@@ -255,7 +259,7 @@ function handle(actor: Actor, m: RpcMessage): Json | null {
     }
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS.map(({ run: _run, ...t }) => t) });
-    case 'tools/call': return reply(callTool(actor, m.params ?? {}));
+    case 'tools/call': return reply(await callTool(actor, m.params ?? {}, origin));
     case 'resources/list': return reply({ resources: [] });
     case 'prompts/list': return reply({ prompts: [] });
     default:
@@ -264,7 +268,7 @@ function handle(actor: Actor, m: RpcMessage): Json | null {
   }
 }
 
-export function mcpHandler(req: Request, res: Response) {
+export async function mcpHandler(req: Request, res: Response) {
   if (req.method !== 'POST') {
     res.status(405).set('Allow', 'POST').json({ error: 'This MCP server is stateless; use POST' });
     return;
@@ -277,7 +281,16 @@ export function mcpHandler(req: Request, res: Response) {
   }
   const body = req.body as RpcMessage | RpcMessage[];
   const batch = Array.isArray(body);
-  const replies = (batch ? body : [body]).map((m) => handle(actor, m ?? {})).filter((r): r is Json => r !== null);
+  const messages = batch ? body : [body];
+  if (batch && messages.length > 1 && messages.some(m => m?.params?.name === 'read_attachment')) {
+    res.status(400).json({ error: 'Request each attachment separately' });
+    return;
+  }
+  const replies: Json[] = [];
+  for (const message of messages) {
+    const result = await handle(actor, message ?? {}, fileOrigin(req));
+    if (result) replies.push(result);
+  }
   if (!replies.length) {
     res.status(202).end();
     return;
